@@ -18,17 +18,35 @@ library(UCell)
 theme_set(theme_cowplot())   # Use cowplot theme
 set.seed(12345)              # Reproducibility
 allowWGCNAThreads(nThreads = 16) # Parallelization
+# Match the archived Paola network (the earlier generic script used 8 and 5).
+soft_power <- 10
+min_module_size <- 10
 
 # --- Input ---
 input_path <- "."
-seurat_obj <- readRDS(file.path(input_path, "Enlineage.rds"))
+args <- commandArgs(trailingOnly = TRUE)
+input_file <- if (length(args) >= 1) args[1] else file.path(input_path, "Enlineage.rds")
+seurat_obj <- readRDS(input_file)
 DefaultAssay(seurat_obj) <- "RNA"
 
-# Restrict to TE features if TE.list is available
-TE_info <- read.table("mouse_te.txt", sep = "\t")
+# Retain the original repeat feature set for normalization and metacells.
+te_annotation <- file.path(dirname(input_file), "mouse_te.txt")
+if (!file.exists(te_annotation)) {
+  te_annotation <- file.path("data", "mouse_te.txt")
+}
+TE_info <- read.table(te_annotation, sep = "\t")
 TE_info$V1 <- gsub("_", "-", TE_info$V1)
 TE.list <- TE_info$V1
 seurat_obj <- seurat_obj[rownames(seurat_obj) %in% TE.list, ]
+
+# Use only the four TE classes in the co-expression network.
+network_TE.list <- unique(TE_info$V1[TE_info$V2 %in% c("LINE", "SINE", "LTR", "DNA")])
+
+# Paola uses RGC; other datasets may use NE & RGC.
+lineage_groups <- c("NE & RGC", "IPC", "EN")
+if (!"NE & RGC" %in% seurat_obj$celltype && "RGC" %in% seurat_obj$celltype) {
+  lineage_groups[1] <- "RGC"
+}
 
 # --- Data preprocessing ---
 seurat_obj<-NormalizeData(seurat_obj)%>%ScaleData()
@@ -57,18 +75,22 @@ seurat_obj<- NormalizeMetacells(seurat_obj)
 gc()
 
 # --- Expression setup ---
+# Apply the class filter after the original fraction selection and metacell
+# normalization so the retained features have the same normalized expression.
 seurat_obj<-SetDatExpr(
   seurat_obj,
-  group_name = c('NE & RGC', "IPC",'EN'),
+  group_name = lineage_groups,
   group.by='celltype',
   assay = 'RNA',
-  slot = 'data'
+  slot = 'data',
+  features = intersect(GetWGCNAGenes(seurat_obj), network_TE.list)
 )
 
 # --- Soft-thresholding ---
 seurat_obj <- TestSoftPowers(
   seurat_obj,
-  networkType = 'signed'
+  networkType = 'signed',
+  corFnc = 'cor' # match the Pearson correlation used by ConstructNetwork
 )
 plot_list <- PlotSoftPowers(seurat_obj)
 wrap_plots(plot_list, ncol=2)
@@ -77,12 +99,15 @@ head(power_table,20)
 
 # --- Co-expression network construction ---
 seurat_obj <- ConstructNetwork(
-  seurat_obj, soft_power= 8, 
-  setDatExpr=FALSE,
-  minModuleSize = 5,
-  overwrite_tom = T,
+  seurat_obj, soft_power = soft_power,
+  networkType = 'signed',
+  corType = 'pearson',
+  minModuleSize = min_module_size,
+  overwrite_tom = FALSE,
   deepSplit = 4,
-  tom_name = 'Celltype-coexpression' # name of the topoligical overlap matrix written to disk
+  mergeCutHeight = 0.2,
+  pamStage = FALSE,
+  tom_name = 'Celltype-coexpression-TEonly' # keep a separate TOM for this network
 )
 
 PlotDendrogram(seurat_obj, main='Celltype hdWGCNA Dendrogram')
@@ -101,7 +126,9 @@ hMEs<-GetMEs(seurat_obj)
 
 # --- Compute connectivity and hub genes ---
 seurat_obj <- ModuleConnectivity(
-  seurat_obj
+  seurat_obj,
+  group.by = 'celltype',
+  group_name = lineage_groups
 )
 PlotKMEs(seurat_obj, ncol=5)
 
@@ -145,4 +172,5 @@ seurat_obj@meta.data <- cbind(seurat_obj@meta.data, MEs)
 
 DotPlot(seurat_obj, features=mods, group.by = 'celltype',dot.scale = 10)+
   coord_flip() +
+  guides(size = guide_legend(title = "Cells with hME > 0 (%)")) +
   scale_color_gradientn(values = seq(0,1,0.2),colors = (c('#176BA0','black','#EE9A3A')))
